@@ -1,0 +1,367 @@
+openapi: 3.0.3
+info:
+  title: Trust-it API
+  version: 1.0.0
+  description: Public product cards, idempotent product creation, and QR image generation.
+servers:
+  - url: http://localhost:8080
+    description: Local Docker Compose API
+tags:
+  - name: Items
+  - name: System
+paths:
+  /:
+    get:
+      tags: [System]
+      summary: Open Swagger UI
+      operationId: openSwaggerUI
+      responses:
+        '302':
+          description: Redirects to the Swagger UI URL configured by SWAGGER_URL.
+          headers:
+            Location:
+              schema:
+                type: string
+                format: uri
+  /api/v1/items:
+    post:
+      tags: [Items]
+      summary: Create a product
+      operationId: createItem
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Opaque non-blank key, at most 200 UTF-8 bytes. Reusing it with a different request returns 409.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateItemRequest'
+            example:
+              producer_id: producer-123
+              sku: SKU-42
+              name: Sample product
+              description: Product description
+              attributes:
+                color: blue
+                weight_g: 250
+      responses:
+        '201':
+          description: Product created, or the previous response for an idempotent retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Idempotency key was already used with a different request body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/items/{item_id}:
+    get:
+      tags: [Items]
+      summary: Get a product card
+      operationId: getItem
+      parameters:
+        - $ref: '#/components/parameters/ItemID'
+      responses:
+        '200':
+          $ref: '#/components/responses/ItemCard'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /i/{item_id}:
+    get:
+      tags: [Items]
+      summary: Get a public product card by its QR URL
+      operationId: getPublicItemCard
+      parameters:
+        - $ref: '#/components/parameters/ItemID'
+      responses:
+        '200':
+          $ref: '#/components/responses/ItemCard'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/items/{item_id}/qr:
+    get:
+      tags: [Items]
+      summary: Get a product QR code image
+      description: Returns a 256×256 PNG encoding the public URL `${PUBLIC_BASE_URL}/i/{item_id}`.
+      operationId: getItemQRCode
+      parameters:
+        - $ref: '#/components/parameters/ItemID'
+      responses:
+        '200':
+          description: QR code image.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              description: Public cache for five minutes.
+            Content-Disposition:
+              schema:
+                type: string
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/items/{item_id}/history:
+    post:
+      tags: [Items]
+      summary: Append a logistics history event
+      operationId: addItemHistory
+      parameters:
+        - $ref: '#/components/parameters/ItemID'
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Required when event_id is omitted. Reuse with the same body is idempotent.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateHistoryEventRequest'
+      responses:
+        '201':
+          description: Event appended, or the stored response for an idempotent retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HistoryEventCreated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Idempotency key conflicts with a prior body or event_id is already in use.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /healthz:
+    get:
+      tags: [System]
+      summary: Check API and PostgreSQL availability
+      operationId: healthCheck
+      responses:
+        '204':
+          description: API and PostgreSQL are available.
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  parameters:
+    ItemID:
+      name: item_id
+      in: path
+      required: true
+      description: UUIDv4 product identifier.
+      schema:
+        type: string
+        format: uuid
+  schemas:
+    CreateItemRequest:
+      type: object
+      additionalProperties: false
+      required: [producer_id, name]
+      properties:
+        producer_id:
+          type: string
+          description: Required non-blank value, at most 200 UTF-8 bytes.
+        sku:
+          type: string
+          description: Optional non-blank value, at most 200 UTF-8 bytes when provided.
+          nullable: true
+        name:
+          type: string
+          description: Required non-blank value, at most 500 UTF-8 bytes.
+        description:
+          type: string
+          description: At most 10,000 UTF-8 bytes.
+        attributes:
+          type: object
+          additionalProperties: true
+    CreatedItem:
+      allOf:
+        - $ref: '#/components/schemas/Item'
+        - type: object
+          required: [public_url]
+          properties:
+            public_url:
+              type: string
+              format: uri
+    Item:
+      type: object
+      required: [item_id, version, created_at, producer_id, name, description, attributes, verification]
+      properties:
+        item_id:
+          type: string
+          format: uuid
+        public_url:
+          type: string
+          format: uri
+        version:
+          type: integer
+          example: 1
+        created_at:
+          type: string
+          format: date-time
+        producer_id:
+          type: string
+        sku:
+          type: string
+          nullable: true
+        name:
+          type: string
+        description:
+          type: string
+        attributes:
+          type: object
+          additionalProperties: true
+        verification:
+          $ref: '#/components/schemas/Verification'
+    ItemCard:
+      type: object
+      required: [item, history]
+      properties:
+        item:
+          $ref: '#/components/schemas/Item'
+        history:
+          type: array
+          items:
+            $ref: '#/components/schemas/HistoryEvent'
+    HistoryEvent:
+      type: object
+      required: [event_id, event_type, occurred_at, recorded_at, payload]
+      properties:
+        event_id:
+          type: string
+          format: uuid
+        event_type:
+          type: string
+        occurred_at:
+          type: string
+          format: date-time
+        recorded_at:
+          type: string
+          format: date-time
+        actor_id:
+          type: string
+          nullable: true
+        payload:
+          type: object
+          additionalProperties: true
+    CreateHistoryEventRequest:
+      type: object
+      additionalProperties: false
+      required: [event_type, occurred_at]
+      properties:
+        event_id:
+          type: string
+          format: uuid
+          description: Optional idempotency key when the Idempotency-Key header is omitted.
+        event_type:
+          type: string
+          description: Required, at most 100 UTF-8 bytes.
+        occurred_at:
+          type: string
+          format: date-time
+        actor_id:
+          type: string
+          nullable: true
+        payload:
+          type: object
+          additionalProperties: true
+    HistoryEventCreated:
+      type: object
+      required: [event_id, recorded_at]
+      properties:
+        event_id:
+          type: string
+          format: uuid
+        recorded_at:
+          type: string
+          format: date-time
+    Verification:
+      type: object
+      required: [result, reason]
+      properties:
+        result:
+          type: string
+          enum: [confirmed, unconfirmed]
+          example: unconfirmed
+        reason:
+          type: string
+          example: awaiting_batch
+    ApiError:
+      type: object
+      required: [code, message, request_id]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string
+  responses:
+    BadRequest:
+      description: Invalid request, JSON body, or item UUID.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    NotFound:
+      description: Product does not exist.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    Unavailable:
+      description: API or database is temporarily unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    InternalError:
+      description: The API could not complete the request.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    ItemCard:
+      description: Product card and its append-only history.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ItemCard'

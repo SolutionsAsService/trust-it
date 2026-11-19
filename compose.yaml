@@ -1,0 +1,109 @@
+services:
+  api:
+    build: .
+    environment:
+      HTTP_ADDR: ":8080"
+      DATABASE_URL: "postgres://trustit:${POSTGRES_PASSWORD:-trustit-dev}@postgres:5432/trustit?sslmode=disable"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://localhost:8080}"
+      SWAGGER_URL: "${SWAGGER_URL:-http://localhost:8082}"
+      DATABASE_MAX_CONNS: "20"
+    ports:
+      - "${HTTP_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: trustit
+      POSTGRES_USER: trustit
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-trustit-dev}"
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trustit -d trustit"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    environment:
+      CLICKHOUSE_DB: trustit
+      CLICKHOUSE_USER: "${CLICKHOUSE_USER:-trustit}"
+      CLICKHOUSE_PASSWORD: "${CLICKHOUSE_PASSWORD:-trustit-dev}"
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./clickhouse/init/001_views.sql:/docker-entrypoint-initdb.d/001_views.sql:ro
+      - ./clickhouse/config/users.d/trustit-cors.xml:/etc/clickhouse-server/users.d/trustit-cors.xml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user $$CLICKHOUSE_USER --password $$CLICKHOUSE_PASSWORD --query 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  analytics-worker:
+    build: .
+    entrypoint: ["/usr/local/bin/analytics-worker"]
+    environment:
+      DATABASE_URL: "postgres://trustit:${POSTGRES_PASSWORD:-trustit-dev}@postgres:5432/trustit?sslmode=disable"
+      CLICKHOUSE_HTTP_URL: "http://clickhouse:8123"
+      CLICKHOUSE_DB: trustit
+      CLICKHOUSE_USER: "${CLICKHOUSE_USER:-trustit}"
+      CLICKHOUSE_PASSWORD: "${CLICKHOUSE_PASSWORD:-trustit-dev}"
+    depends_on:
+      api:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    restart: unless-stopped
+
+  tabix:
+    image: spoonest/clickhouse-tabix-web-client:latest
+    platform: linux/amd64
+    environment:
+      CH_NAME: Trust-it ClickHouse
+      CH_HOST: "${TABIX_CH_HOST:-localhost:8123}"
+      CH_LOGIN: "${CLICKHOUSE_USER:-trustit}"
+      CH_PASSWORD: "${CLICKHOUSE_PASSWORD:-trustit-dev}"
+    ports:
+      - "127.0.0.1:${TABIX_PORT:-8083}:80"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    restart: unless-stopped
+
+  swagger-ui:
+    image: swaggerapi/swagger-ui:v5.18.2
+    environment:
+      PORT: 8080
+      BASE_URL: /
+      SWAGGER_JSON: /openapi.yaml
+      DOC_EXPANSION: list
+    ports:
+      - "${SWAGGER_PORT:-8082}:8080"
+    volumes:
+      - ./openapi.yaml:/openapi.yaml:ro
+      - ./docker/swagger-ui/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  clickhouse_data:
