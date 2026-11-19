@@ -14,7 +14,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -39,6 +42,41 @@ type app struct {
 	swaggerURL    string
 	viewEvents    chan viewEvent
 	droppedViews  atomic.Uint64
+	metrics       *apiMetrics
+}
+
+type requestMetricKey struct {
+	method string
+	path   string
+	status int
+}
+
+type apiMetrics struct {
+	mu         sync.Mutex
+	requests   map[requestMetricKey]uint64
+	latency    map[string][6]uint64
+	latencySum map[string]float64
+	pgErrors   atomic.Uint64
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusWriter) Write(body []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(body)
 }
 
 type viewEvent struct {
@@ -104,17 +142,18 @@ func main() {
 
 	serviceCtx, cancelService := context.WithCancel(ctx)
 	defer cancelService()
-	service := &app{db: db, publicBaseURL: strings.TrimRight(cfg.publicBaseURL, "/"), swaggerURL: cfg.swaggerURL, viewEvents: make(chan viewEvent, 8192)}
+	service := &app{db: db, publicBaseURL: strings.TrimRight(cfg.publicBaseURL, "/"), swaggerURL: cfg.swaggerURL, viewEvents: make(chan viewEvent, 8192), metrics: &apiMetrics{requests: make(map[requestMetricKey]uint64), latency: make(map[string][6]uint64), latencySum: make(map[string]float64)}}
 	service.startViewOutboxWriter(serviceCtx)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", service.root)
 	mux.HandleFunc("GET /healthz", service.health)
+	mux.HandleFunc("GET /metrics", service.metricsHandler)
 	mux.HandleFunc("POST /api/v1/items", service.createItem)
 	mux.HandleFunc("GET /api/v1/items/{itemID}", service.getItem)
 	mux.HandleFunc("POST /api/v1/items/{itemID}/history", service.addHistory)
 	mux.HandleFunc("GET /api/v1/items/{itemID}/qr", service.getItemQR)
 	mux.HandleFunc("GET /i/{itemID}", service.getItem)
-	server := &http.Server{Addr: cfg.addr, Handler: requestID(cors(mux)), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	server := &http.Server{Addr: cfg.addr, Handler: requestID(cors(service.observeRequests(mux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Printf("Trust-it API listening on %s", cfg.addr)
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("HTTP server: %v", err)
@@ -205,6 +244,128 @@ func (a *app) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *app) observeRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		tracked := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(tracked, r)
+		status := tracked.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		path := r.Pattern
+		if path == "" {
+			path = "unmatched"
+		} else if _, pattern, ok := strings.Cut(path, " "); ok {
+			path = pattern
+		}
+		duration := time.Since(started).Seconds()
+		key := requestMetricKey{method: r.Method, path: path, status: status}
+		labels := r.Method + " " + path
+		var buckets [6]uint64
+		for i, bound := range [...]float64{0.005, 0.05, 0.1, 0.5, 1, 1e100} {
+			if duration <= bound {
+				buckets[i] = 1
+			}
+		}
+		a.metrics.mu.Lock()
+		a.metrics.requests[key]++
+		current := a.metrics.latency[labels]
+		for i := range current {
+			current[i] += buckets[i]
+		}
+		a.metrics.latency[labels] = current
+		a.metrics.latencySum[labels] += duration
+		a.metrics.mu.Unlock()
+		if status == http.StatusServiceUnavailable {
+			a.metrics.pgErrors.Add(1)
+		}
+	})
+}
+
+func (a *app) metricsHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	a.metrics.mu.Lock()
+	requestKeys := make([]requestMetricKey, 0, len(a.metrics.requests))
+	for key := range a.metrics.requests {
+		requestKeys = append(requestKeys, key)
+	}
+	requestCounts := make(map[requestMetricKey]uint64, len(a.metrics.requests))
+	for key, count := range a.metrics.requests {
+		requestCounts[key] = count
+	}
+	latencyKeys := make([]string, 0, len(a.metrics.latency))
+	latencyCounts := make(map[string][6]uint64, len(a.metrics.latency))
+	latencySums := make(map[string]float64, len(a.metrics.latency))
+	for key, count := range a.metrics.latency {
+		latencyKeys = append(latencyKeys, key)
+		latencyCounts[key] = count
+		latencySums[key] = a.metrics.latencySum[key]
+	}
+	a.metrics.mu.Unlock()
+	sort.Slice(requestKeys, func(i, j int) bool {
+		left, right := requestKeys[i], requestKeys[j]
+		if left.path != right.path {
+			return left.path < right.path
+		}
+		if left.method != right.method {
+			return left.method < right.method
+		}
+		return left.status < right.status
+	})
+	fmt.Fprintln(w, "# HELP trustit_api_requests_total Total HTTP requests handled by the API.")
+	fmt.Fprintln(w, "# TYPE trustit_api_requests_total counter")
+	for _, key := range requestKeys {
+		fmt.Fprintf(w, "trustit_api_requests_total{method=%q,route=%q,status=%q} %d\n", key.method, key.path, strconv.Itoa(key.status), requestCounts[key])
+	}
+	fmt.Fprintln(w, "# HELP trustit_api_request_duration_seconds API request duration histogram.")
+	fmt.Fprintln(w, "# TYPE trustit_api_request_duration_seconds histogram")
+	sort.Strings(latencyKeys)
+	for _, key := range latencyKeys {
+		method, route, _ := strings.Cut(key, " ")
+		labels := fmt.Sprintf("method=%q,route=%q", method, route)
+		counts := latencyCounts[key]
+		for i, bound := range [...]string{"0.005", "0.05", "0.1", "0.5", "1", "+Inf"} {
+			fmt.Fprintf(w, "trustit_api_request_duration_seconds_bucket{%s,le=%q} %d\n", labels, bound, counts[i])
+		}
+		fmt.Fprintf(w, "trustit_api_request_duration_seconds_count{%s} %d\n", labels, counts[5])
+		fmt.Fprintf(w, "trustit_api_request_duration_seconds_sum{%s} %.9f\n", labels, latencySums[key])
+	}
+	fmt.Fprintln(w, "# HELP trustit_postgres_unavailable_responses_total API responses indicating PostgreSQL or persistence unavailability.")
+	fmt.Fprintln(w, "# TYPE trustit_postgres_unavailable_responses_total counter")
+	fmt.Fprintf(w, "trustit_postgres_unavailable_responses_total %d\n", a.metrics.pgErrors.Load())
+	fmt.Fprintln(w, "# HELP trustit_view_events_dropped_total View events dropped because the in-memory queue was full.")
+	fmt.Fprintln(w, "# TYPE trustit_view_events_dropped_total counter")
+	fmt.Fprintf(w, "trustit_view_events_dropped_total %d\n", a.droppedViews.Load())
+
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
+	var pending, dead int64
+	var oldestAge float64
+	err := a.db.QueryRow(ctx, `SELECT
+		COUNT(*) FILTER (WHERE d.status IN ('pending','processing')),
+		COUNT(*) FILTER (WHERE d.status='dead'),
+		COALESCE(EXTRACT(EPOCH FROM now() - MIN(e.created_at) FILTER (WHERE d.status IN ('pending','processing'))),0)
+		FROM outbox_deliveries d JOIN outbox_events e USING (outbox_id)`).Scan(&pending, &dead, &oldestAge)
+	pgUp := 1
+	if err != nil {
+		pgUp = 0
+		pending, dead, oldestAge = 0, 0, 0
+	}
+	fmt.Fprintln(w, "# HELP trustit_postgres_up Whether PostgreSQL is reachable and queue metrics can be collected.")
+	fmt.Fprintln(w, "# TYPE trustit_postgres_up gauge")
+	fmt.Fprintf(w, "trustit_postgres_up %d\n", pgUp)
+	fmt.Fprintln(w, "# HELP trustit_outbox_pending_deliveries Number of pending or leased outbox deliveries.")
+	fmt.Fprintln(w, "# TYPE trustit_outbox_pending_deliveries gauge")
+	fmt.Fprintf(w, "trustit_outbox_pending_deliveries %d\n", pending)
+	fmt.Fprintln(w, "# HELP trustit_outbox_dead_deliveries Number of dead-lettered outbox deliveries.")
+	fmt.Fprintln(w, "# TYPE trustit_outbox_dead_deliveries gauge")
+	fmt.Fprintf(w, "trustit_outbox_dead_deliveries %d\n", dead)
+	fmt.Fprintln(w, "# HELP trustit_outbox_oldest_pending_seconds Age of the oldest pending or leased outbox delivery.")
+	fmt.Fprintln(w, "# TYPE trustit_outbox_oldest_pending_seconds gauge")
+	fmt.Fprintf(w, "trustit_outbox_oldest_pending_seconds %.3f\n", oldestAge)
 }
 
 func (a *app) root(w http.ResponseWriter, r *http.Request) {

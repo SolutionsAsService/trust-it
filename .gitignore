@@ -6,6 +6,7 @@
 # IDE and editor state
 .idea/
 .vscode/
+backups/
 
 # Go build output
 /bin/

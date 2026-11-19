@@ -180,6 +180,19 @@ paths:
           description: API and PostgreSQL are available.
         '503':
           $ref: '#/components/responses/Unavailable'
+  /metrics:
+    get:
+      tags: [System]
+      summary: Prometheus metrics
+      operationId: getMetrics
+      description: Exposes bounded-cardinality API request metrics and PostgreSQL/outbox health metrics for local or trusted-network scraping.
+      responses:
+        '200':
+          description: Prometheus text exposition format.
+          content:
+            text/plain:
+              schema:
+                type: string
 components:
   parameters:
     ItemID:

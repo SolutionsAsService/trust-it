@@ -22,6 +22,8 @@ docker compose up --build -d
 | ClickHouse HTTP | [http://localhost:8123](http://localhost:8123) | HTTP-интерфейс БД; используется worker-ом и Tabix |
 | PostgreSQL | `localhost:5432` | Транзакционная БД API и outbox queue |
 
+Метрики API доступны в формате Prometheus по адресу [http://localhost:8080/metrics](http://localhost:8080/metrics). Endpoint предназначен для локального или доверенного мониторинга; не публикуйте его в незащищённую сеть.
+
 Порты настраиваются через `HTTP_PORT`, `SWAGGER_PORT`, `TABIX_PORT`, `CLICKHOUSE_HTTP_PORT` и `POSTGRES_PORT`. Нативный TCP-порт ClickHouse доступен только внутри Docker-сети. Если меняете `SWAGGER_PORT`, обновите также `SWAGGER_URL`. Если меняете `CLICKHOUSE_HTTP_PORT`, обновите `TABIX_CH_HOST` так, чтобы он содержал адрес ClickHouse, доступный браузеру, например `localhost:8124`.
 
 При копировании `.env.example` Tabix автоматически подключается к ClickHouse по `localhost:8123` с учётными данными `trustit` / `change-me-clickhouse`. При запуске без `.env` ClickHouse использует локальные значения по умолчанию `trustit` / `trustit-dev`. Tabix и ClickHouse HTTP опубликованы только на loopback (`127.0.0.1`); измените пароли перед использованием в общей или production-сети. Порт ClickHouse доступен с хоста, чтобы браузер Tabix мог подключиться к нему напрямую.
@@ -91,6 +93,24 @@ PostgreSQL `outbox_events` — transactional outbox. Таблица `outbox_deli
 Записи `item_version.created` создают delivery `blockchain_batcher`, который будет обрабатываться в отдельном блокчейн-этапе. События истории остаются в outbox для дальнейших consumers.
 
 ClickHouse разрешает CORS для прямого подключения Tabix. Пользователь/пароль ClickHouse передаются в браузер локального Tabix, поэтому используйте эти настройки только в локальной или защищённой сети и задавайте отдельные пароли для среды.
+
+## Резервное копирование PostgreSQL
+
+Команда ниже сохраняет custom-format dump в `backups/` (эта папка исключена из Git):
+
+```sh
+scripts/backup-postgres.sh
+# или укажите путь к файлу
+scripts/backup-postgres.sh /secure-backups/trustit.dump
+```
+
+Проверка действительно восстанавливает dump во временную отдельную БД в контейнере PostgreSQL, проверяет ключевые таблицы и удаляет временную БД:
+
+```sh
+scripts/verify-postgres-backup.sh backups/trustit-YYYYMMDDTHHMMSSZ.dump
+```
+
+Запускайте backup по расписанию средствами хоста и регулярно выполняйте проверку восстановления. Скрипты не настраивают расписание, репликацию или отказоустойчивое хранилище; целевые RPO=0 и RTO до 15 минут требуют отдельной production-конфигурации. Оценки объёма данных и роста приведены в разделе 7 [системного дизайна](sysdiz.md#7-оценка-объёма-хранения); они не включают точный запас на индексы, WAL, реплики и резервные копии.
 
 ## Swagger и OpenAPI
 
