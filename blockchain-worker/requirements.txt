@@ -1,0 +1,2 @@
+web3==7.14.0
+psycopg[binary]==3.2.10

@@ -15,3 +15,17 @@ backups/
 
 # OS files
 .DS_Store
+
+# Foundry artifacts
+blockchain-deployer/out/
+blockchain-deployer/cache/
+blockchain-deployer/broadcast/
+secrets/
+__pycache__/
+
+# React frontend
+frontend/node_modules/
+frontend/dist/
+
+.playwright-cli/
+output/playwright/

@@ -10,6 +10,162 @@ tags:
   - name: Items
   - name: System
 paths:
+  /api/auth/wallet/challenge:
+    post:
+      summary: Issue a five-minute cookie-bound MetaMask login challenge
+      description: Requires frontend Origin. At most 20 challenges per wallet per 15 minutes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [address, role]
+              properties:
+                address: {type: string, pattern: '^0x[0-9a-fA-F]{40}$'}
+                role: {type: string, enum: [producer, merchant]}
+      responses:
+        '200': {description: Message to sign with personal_sign and HttpOnly challenge cookie}
+        '400': {description: Invalid wallet or role}
+        '403': {description: Invalid Origin}
+        '429': {description: Too many challenges}
+        '503': {description: Authentication unavailable}
+  /api/auth/wallet/login:
+    post:
+      summary: Verify a single-use MetaMask signature and create a session
+      description: Requires the challenge cookie and frontend Origin. Returning wallets retain their role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [signature]
+              properties:
+                signature: {type: string}
+      responses:
+        '200': {description: User profile including wallet_address and HttpOnly session cookie}
+        '400': {description: Invalid request}
+        '401': {description: Invalid, expired, or replayed signature}
+        '403': {description: Invalid Origin}
+        '503': {description: Authentication unavailable}
+  /api/v1/publications:
+    post:
+      security: [{sessionCookie: []}]
+      summary: Prepare one immutable owner-paid batch of 1 to 1000 products
+      description: Requires producer wallet and frontend Origin. All products must belong to this producer. Complete retries reuse the same batch regardless of input order. Existing batches cannot be changed or merged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [item_ids]
+              properties:
+                item_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  uniqueItems: true
+                  items: {type: string, format: uuid}
+      responses:
+        '200': {description: Fixed items, item_count, batch_id, root, registry read call and MetaMask transaction}
+        '400': {description: Invalid selection}
+        '401': {description: Sign-in required}
+        '403': {description: Producer wallet or valid Origin required}
+        '404': {description: Some products do not exist or belong to another producer}
+        '409': {description: Selection conflicts with an existing immutable batch}
+        '503': {description: Database or registry unavailable}
+  /api/v1/publications/{batch_id}/prepare:
+    post:
+      security: [{sessionCookie: []}]
+      summary: Resume the entire fixed batch without changing its contents
+      parameters:
+        - {in: path, name: batch_id, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Fixed items and same MetaMask transaction}
+        '400': {description: Invalid batch ID}
+        '401': {description: Sign-in required}
+        '403': {description: Producer wallet or valid Origin required}
+        '404': {description: Batch not found or owned by another producer}
+        '409': {description: Batch uses another registry or wallet}
+        '503': {description: Publication unavailable}
+  /api/v1/publications/{batch_id}/transaction:
+    post:
+      security: [{sessionCookie: []}]
+      summary: Report a wallet transaction for RPC validation
+      description: Checks chain, sender, recipient, zero value and exact calldata. Observer independently verifies finality and discovers mined events if this callback is lost.
+      parameters:
+        - {in: path, name: batch_id, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [transaction_hash]
+              properties:
+                transaction_hash: {type: string}
+      responses:
+        '204': {description: Valid transaction recorded; awaiting finality}
+        '400': {description: Invalid hash or mismatched transaction}
+        '401': {description: Sign-in required}
+        '403': {description: Producer or valid Origin required}
+        '404': {description: Batch not found}
+        '503': {description: Transaction not yet visible or service unavailable}
+  /api/v1/items/{item_id}/publication:
+    post:
+      security: [{sessionCookie: []}]
+      summary: Prepare an owner-paid MetaMask publication transaction
+      description: Producer and product owner only. Returns the same batch and calldata on retry. Does not sign or broadcast. Requires wallet registry v2 and matching frontend Origin.
+      parameters:
+        - in: path
+          name: item_id
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Batch ID, root, registry key, hexadecimal chain ID, registry_read call, and transaction with from/to/data/value for eth_sendTransaction
+        '400': {description: Invalid product ID}
+        '401': {description: Sign-in required}
+        '403': {description: Producer wallet or valid Origin required}
+        '404': {description: Product does not exist or belongs to another producer}
+        '409': {description: Existing publication belongs to another registry or wallet}
+        '503': {description: Database, RPC, or wallet registry v2 unavailable}
+  /api/auth/me:
+    get:
+      security: [{sessionCookie: []}]
+      summary: Get signed-in user's id, wallet_address, name and role
+      responses:
+        '200':
+          description: Current user
+        '401':
+          description: Sign-in required
+  /api/auth/logout:
+    post:
+      security: [{sessionCookie: []}]
+      summary: Revoke current session; requires frontend Origin
+      responses:
+        '204':
+          description: Signed out
+        '401':
+          description: Sign-in required
+        '403':
+          description: Invalid Origin
+  /api/v1/admin/stats:
+    get:
+      security: [{sessionCookie: []}]
+      summary: Count registered producer accounts and all products; admin only
+      responses:
+        '200':
+          description: Object with producers and items counts
+        '401':
+          description: Sign-in required
+        '403':
+          description: Administrator role required
   /:
     get:
       tags: [System]
@@ -24,10 +180,63 @@ paths:
                 type: string
                 format: uri
   /api/v1/items:
+    get:
+      tags: [Items]
+      summary: List all products and search by name or SKU
+      description: Requires a signed-in account. Returns current product versions newest first. Search is case-insensitive and treats wildcard characters literally.
+      security: [{sessionCookie: []}]
+      parameters:
+        - name: mine
+          in: query
+          schema: {type: boolean, default: false}
+          description: Restrict products to the authenticated producer.
+        - name: publication_status
+          in: query
+          schema: {type: string, enum: [awaiting, confirming, published]}
+        - name: q
+          in: query
+          schema: {type: string, maxLength: 500}
+          description: Literal substring of product name or SKU; at most 500 UTF-8 bytes.
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+        - name: cursor
+          in: query
+          schema: {type: string}
+          description: Opaque next_cursor from the previous page. Preserve q when paging.
+      responses:
+        '200':
+          description: Product summaries and pagination cursor; empty next_cursor means the last page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [item_id, producer_id, sku, name, created_at]
+                      properties:
+                        item_id: {type: string, format: uuid}
+                        producer_id: {type: string}
+                        sku: {type: string, nullable: true}
+                        name: {type: string}
+                        created_at: {type: string, format: date-time}
+                        publication_status: {type: string, enum: [awaiting, confirming, published]}
+                        batch_id: {type: string, description: Empty when not assigned to a batch}
+                        batch_count: {type: integer}
+                  next_cursor: {type: string}
+        '400': {description: Invalid search or pagination parameters}
+        '401': {description: Sign-in required}
+        '503': {description: Product directory unavailable}
     post:
       tags: [Items]
       summary: Create a product
       operationId: createItem
+      security: [{sessionCookie: []}]
+      description: Requires a producer session and frontend Origin. The server sets producer_id from the signed-in account.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -50,6 +259,10 @@ paths:
                 color: blue
                 weight_g: 250
       responses:
+        '401':
+          description: Sign-in required
+        '403':
+          description: Incorrect role or request Origin
         '201':
           description: Product created, or the previous response for an idempotent retry.
           content:
@@ -137,6 +350,8 @@ paths:
       tags: [Items]
       summary: Append a logistics history event
       operationId: addItemHistory
+      security: [{sessionCookie: []}]
+      description: Requires a merchant session and frontend Origin.
       parameters:
         - $ref: '#/components/parameters/ItemID'
         - name: Idempotency-Key
@@ -152,6 +367,10 @@ paths:
             schema:
               $ref: '#/components/schemas/CreateHistoryEventRequest'
       responses:
+        '401':
+          description: Sign-in required
+        '403':
+          description: Incorrect role or request Origin
         '201':
           description: Event appended, or the stored response for an idempotent retry.
           content:
@@ -180,6 +399,26 @@ paths:
           description: API and PostgreSQL are available.
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/items/{item_id}/verification:
+    get:
+      tags: [Items]
+      summary: Verify producer leaf, Merkle proof and confirmed chain root
+      parameters:
+        - $ref: '#/components/parameters/ItemID'
+      responses:
+        '200':
+          description: Verification result and available proof metadata; unavailable or stale chain data yields unconfirmed.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /metrics:
     get:
       tags: [System]
@@ -194,6 +433,11 @@ paths:
               schema:
                 type: string
 components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: trustit_session
   parameters:
     ItemID:
       name: item_id

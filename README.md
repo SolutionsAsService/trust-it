@@ -1,75 +1,77 @@
 # Trust-it
 
-Go API для публичных карточек товаров, append-only логистической истории и асинхронной аналитики просмотров. Все сервисы разработки запускаются через Docker Compose.
+A Go API for public product cards, append-only logistics history and asynchronous view analytics. All development services run through Docker Compose.
 
-## Запуск
+See [docs/en](docs/en/README.md) for detailed documentation, including [blockchain deployment and contract checks](docs/en/blockchain-config.md).
+
+## Getting started
 
 ```sh
 cp .env.example .env
-# При необходимости измените локальные пароли в .env
+# Change local passwords in .env as needed.
 docker compose up --build -d
 ```
 
-Контейнеры: API, PostgreSQL, ClickHouse, ClickHouse analytics worker, Swagger UI и Tabix. Миграции PostgreSQL применяются API при старте; таблица ClickHouse создаётся скриптом первичной инициализации и проверяется worker-ом. PostgreSQL и ClickHouse используют отдельные Docker volumes.
+Services include the API, PostgreSQL, ClickHouse, analytics worker, Swagger UI and Tabix. The API applies PostgreSQL migrations at startup. A ClickHouse initialization script creates the analytics table, which the worker also checks. PostgreSQL and ClickHouse use separate persistent Docker volumes.
 
-### Локальные адреса
+### Local URLs
 
-| Сервис | Адрес | Назначение |
-|---|---|---|
-| API | [http://localhost:8080](http://localhost:8080) | Корень перенаправляет в Swagger UI |
-| Swagger UI | [http://localhost:8082](http://localhost:8082) | Интерактивная документация всех реализованных endpoints |
-| Tabix | [http://localhost:8083](http://localhost:8083) | SQL-интерфейс, автоматически настроенный на ClickHouse |
-| ClickHouse HTTP | [http://localhost:8123](http://localhost:8123) | HTTP-интерфейс БД; используется worker-ом и Tabix |
-| PostgreSQL | `localhost:5432` | Транзакционная БД API и outbox queue |
+| Service | Address | Purpose |
+| --- | --- | --- |
+| API | [http://localhost:8080](http://localhost:8080) | Root redirects to Swagger UI |
+| Swagger UI | [http://localhost:8082](http://localhost:8082) | Interactive documentation for all implemented endpoints |
+| Tabix | [http://localhost:8083](http://localhost:8083) | SQL interface automatically configured for ClickHouse |
+| ClickHouse HTTP | [http://localhost:8123](http://localhost:8123) | Database HTTP interface used by the worker and Tabix |
+| PostgreSQL | `localhost:5432` | Transactional API database and outbox queue |
 
-Метрики API доступны в формате Prometheus по адресу [http://localhost:8080/metrics](http://localhost:8080/metrics). Endpoint предназначен для локального или доверенного мониторинга; не публикуйте его в незащищённую сеть.
+Prometheus metrics are available at [http://localhost:8080/metrics](http://localhost:8080/metrics). This endpoint is intended for local or trusted monitoring access.
 
-Порты настраиваются через `HTTP_PORT`, `SWAGGER_PORT`, `TABIX_PORT`, `CLICKHOUSE_HTTP_PORT` и `POSTGRES_PORT`. Нативный TCP-порт ClickHouse доступен только внутри Docker-сети. Если меняете `SWAGGER_PORT`, обновите также `SWAGGER_URL`. Если меняете `CLICKHOUSE_HTTP_PORT`, обновите `TABIX_CH_HOST` так, чтобы он содержал адрес ClickHouse, доступный браузеру, например `localhost:8124`.
+Configure ports with `HTTP_PORT`, `SWAGGER_PORT`, `TABIX_PORT`, `CLICKHOUSE_HTTP_PORT` and `POSTGRES_PORT`. The native ClickHouse TCP port is available only inside the Docker network. When changing `SWAGGER_PORT`, update `SWAGGER_URL` too. When changing `CLICKHOUSE_HTTP_PORT`, update `TABIX_CH_HOST` to a browser-reachable address such as `localhost:8124`.
 
-При копировании `.env.example` Tabix автоматически подключается к ClickHouse по `localhost:8123` с учётными данными `trustit` / `change-me-clickhouse`. При запуске без `.env` ClickHouse использует локальные значения по умолчанию `trustit` / `trustit-dev`. Tabix и ClickHouse HTTP опубликованы только на loopback (`127.0.0.1`); измените пароли перед использованием в общей или production-сети. Порт ClickHouse доступен с хоста, чтобы браузер Tabix мог подключиться к нему напрямую.
+With `.env.example`, Tabix connects to ClickHouse at `localhost:8123` using `trustit` / `change-me-clickhouse`. Without `.env`, the default ClickHouse credentials are `trustit` / `trustit-dev`. Tabix and ClickHouse HTTP bind only to loopback (`127.0.0.1`). Change development passwords before deployment to a shared or production network. ClickHouse HTTP is exposed to the host so the Tabix browser client can connect directly.
 
 ## API v1
 
-API возвращает JSON, кроме endpoint QR, который отдаёт PNG. В развёрнутом окружении следует использовать HTTPS. Тела POST ограничены 1 MiB.
+Application endpoints return JSON except the QR endpoint, which returns PNG. Use HTTPS in deployed environments. POST bodies are limited to 1 MiB.
 
-### Создать товар
+### Create a product
 
 `POST /api/v1/items`
 
-Заголовки: `Content-Type: application/json`, обязательный `Idempotency-Key` (1–200 символов).
+Headers: `Content-Type: application/json` and a required `Idempotency-Key` (1–200 bytes).
 
 ```json
 {
   "producer_id": "producer-123",
   "sku": "SKU-42",
-  "name": "Пример товара",
-  "description": "Описание",
+  "name": "Sample product",
+  "description": "Product description",
   "attributes": {"color": "blue", "weight_g": 250}
 }
 ```
 
-Сервер назначает UUIDv4 и версию 1. Создание товара, версии, outbox-события, delivery для будущего blockchain batcher и запись идемпотентности фиксируются одной транзакцией. Повтор ключа с тем же телом возвращает прежний ответ; с другим телом — `409 Conflict`.
+The server assigns a UUIDv4 and version 1. Product creation, version creation, the outbox event, blockchain delivery and idempotency record commit in one transaction. Reusing a key with the same body returns the saved response; a different body returns `409 Conflict`.
 
-### Получить карточку и записать просмотр
+### Read a card and record a view
 
 - `GET /api/v1/items/{item_id}` — JSON API.
-- `GET /i/{item_id}` — публичный URL из QR.
+- `GET /i/{item_id}` — public URL encoded in the QR image.
 
-Успешное чтение добавляет событие просмотра в ограниченный буфер API. Запрос карточки не ждёт PostgreSQL outbox writer или ClickHouse. В событии нет IP-адреса и идентификатора пользователя; записываются ID события, ID товара и UTC-время просмотра. Буфер допускает потерю просмотров при заполнении или перезапуске, согласно требованиям к аналитическим данным.
+A successful read adds a view event to a bounded API buffer. The card request does not wait for the PostgreSQL outbox writer or ClickHouse. Events contain only event ID, product ID and UTC view time, without IP addresses or user identifiers. Buffer overflow or process restart can lose views before persistence, as permitted for analytics data.
 
-Ответ содержит объект `item` и массив `history`. Для новой версии товара проверка остаётся `unconfirmed` до будущей блокчейн-интеграции. Ошибки возвращаются как `{ "code": "...", "message": "...", "request_id": "..." }`.
+The response contains an `item` object and a `history` array. A new version remains `unconfirmed` until publication and the configured number of confirmations. Errors use `{ "code": "...", "message": "...", "request_id": "..." }`.
 
-### Получить QR-код
+### Get a QR code
 
 `GET /api/v1/items/{item_id}/qr`
 
-Возвращает PNG 256×256 (`Content-Type: image/png`), который ведёт на `PUBLIC_BASE_URL/i/{item_id}`. Картинка генерируется при запросе и не сохраняется. Для некорректного UUID возвращается `400`, для неизвестного товара — `404`.
+Returns a 256×256 PNG (`Content-Type: image/png`) linking to `PUBLIC_BASE_URL/i/{item_id}`. The image is generated on demand and is not stored. Invalid UUIDs return `400`; unknown products return `404`.
 
-### Добавить событие истории
+### Append a history event
 
 `POST /api/v1/items/{item_id}/history`
 
-Заголовок `Content-Type: application/json`. Передайте `Idempotency-Key` или `event_id` в теле; если заданы оба, ключ запроса берётся из заголовка.
+Use `Content-Type: application/json`. Supply an `Idempotency-Key` header or an `event_id` in the body. When both are present, the header determines the request key.
 
 ```json
 {
@@ -80,45 +82,68 @@ API возвращает JSON, кроме endpoint QR, который отдаё
 }
 ```
 
-`event_type` и `occurred_at` обязательны; `payload` по умолчанию `{}`. Событие и `history_event.created` outbox-запись сохраняются одной транзакцией. Событие нельзя обновить или удалить обычными операциями. Повтор с тем же ключом и телом возвращает первоначальный `201`; конфликт ключа или повторно использованный `event_id` с другим запросом возвращает `409`. `actor_id` — заявленное поле, не подтверждённая личность.
+`event_type` and `occurred_at` are required; `payload` defaults to `{}`. The event and its `history_event.created` outbox record commit atomically. Ordinary operations cannot update or delete the event. Repeating the same key/body returns the original `201`; a conflicting key or reused `event_id` with a different request returns `409`. `actor_id` is a claimed value, not a verified identity.
 
-`GET /healthz` возвращает `204`, если PostgreSQL доступен, иначе `503`. `GET /` перенаправляет в Swagger UI.
+`GET /healthz` returns `204` when PostgreSQL is available and `503` otherwise. `GET /` redirects to Swagger UI.
 
-## Outbox и аналитика
+### Verify a product
 
-PostgreSQL `outbox_events` — transactional outbox. Таблица `outbox_deliveries` работает как сохраняемая в PostgreSQL delivery queue с отдельной записью на consumer, lease для зависших задач, повторными попытками и статусом `dead`. Это позволяет добавлять нескольких независимых consumer без преждевременного подтверждения события другим обработчикам.
+`GET /api/v1/items/{item_id}/verification`
 
-События просмотров асинхронно записываются в outbox с delivery `clickhouse`. `analytics-worker` опрашивает очередь, вставляет события в `trustit.views` по HTTP `JSONEachRow` и подтверждает доставку только после успешного ответа ClickHouse. Ошибки получают backoff и повторяются до 10 попыток; после этого delivery помечается `dead` и остаётся в PostgreSQL для диагностики. Повторная доставка может дать дубликат строки; `ReplacingMergeTree` использует `event_id` для дедупликации при слиянии частей. Схема метрик и retention пока не зафиксированы.
+Returns the verification result and available proof metadata. A positive result requires matching producer data, leaf and Merkle proof, fresh index state and a live RPC root check. Unavailable verification returns `unconfirmed`.
 
-Записи `item_version.created` создают delivery `blockchain_batcher`, который будет обрабатываться в отдельном блокчейн-этапе. События истории остаются в outbox для дальнейших consumers.
+## Outbox and analytics
 
-ClickHouse разрешает CORS для прямого подключения Tabix. Пользователь/пароль ClickHouse передаются в браузер локального Tabix, поэтому используйте эти настройки только в локальной или защищённой сети и задавайте отдельные пароли для среды.
+PostgreSQL `outbox_events` is the transactional event source. `outbox_deliveries` provides a durable PostgreSQL delivery queue with independent consumer records, leases, retries and a `dead` status. Multiple consumers can process an event without acknowledging it prematurely for other consumers.
 
-## Резервное копирование PostgreSQL
+View events are persisted asynchronously with a `clickhouse` delivery. The analytics worker polls the queue, inserts events into `trustit.views` over HTTP using `JSONEachRow`, and acknowledges delivery only after a successful ClickHouse response. Failures retry with backoff for up to ten attempts, after which the delivery remains `dead` for diagnosis. Repeated delivery may create duplicate rows; `ReplacingMergeTree` deduplicates by `event_id` during part merges. Business metrics and retention are not finalized.
 
-Команда ниже сохраняет custom-format dump в `backups/` (эта папка исключена из Git):
+`item_version.created` events create a `blockchain_batcher` delivery handled by the worker in the `blockchain` profile. History events remain in the outbox for future consumers.
+
+ClickHouse enables CORS for direct Tabix connections. ClickHouse credentials are passed to the local Tabix browser client, so use these settings only in local or protected networks and configure environment-specific passwords.
+
+## PostgreSQL backups
+
+Create a custom-format dump in `backups/`, which is excluded from Git:
 
 ```sh
 scripts/backup-postgres.sh
-# или укажите путь к файлу
+# Or specify an output path.
 scripts/backup-postgres.sh /secure-backups/trustit.dump
 ```
 
-Проверка действительно восстанавливает dump во временную отдельную БД в контейнере PostgreSQL, проверяет ключевые таблицы и удаляет временную БД:
+Restore verification loads the dump into a separate temporary database in the PostgreSQL container, checks key tables and removes the temporary database:
 
 ```sh
 scripts/verify-postgres-backup.sh backups/trustit-YYYYMMDDTHHMMSSZ.dump
 ```
 
-Запускайте backup по расписанию средствами хоста и регулярно выполняйте проверку восстановления. Скрипты не настраивают расписание, репликацию или отказоустойчивое хранилище; целевые RPO=0 и RTO до 15 минут требуют отдельной production-конфигурации. Оценки объёма данных и роста приведены в разделе 7 [системного дизайна](sysdiz.md#7-оценка-объёма-хранения); они не включают точный запас на индексы, WAL, реплики и резервные копии.
+Schedule backups on the host and regularly check restoration. The scripts do not configure scheduling, replication or resilient backup storage. Target RPO=0 and RTO≤15 minutes require a separate production configuration. See [storage sizing](docs/en/system-design.md#7-storage-sizing) for data-growth estimates and overhead considerations, including indexes, WAL, replicas and backups.
 
-## Swagger и OpenAPI
+## Swagger and OpenAPI
 
-Swagger UI доступен на [http://localhost:8082](http://localhost:8082); OpenAPI-спецификация — [openapi.yaml](openapi.yaml). Swagger UI запускается контейнером в Compose.
+Swagger UI runs as a Compose container at [http://localhost:8082](http://localhost:8082). The specification is [openapi.yaml](openapi.yaml).
 
-## Ограничения текущей версии
+## Blockchain
 
-- Аутентификация и авторизация записывающих API пока не реализованы; `producer_id` и `actor_id` являются заявленными значениями.
-- Внешние блокчейн-смартконтракты и EVM ещё не подключены.
-- Просмотры могут теряться до фиксации в PostgreSQL outbox; аналитика не влияет на ответ API.
-- ClickHouse использует локальные учётные данные по умолчанию; перед использованием в общей или production-сети задайте пароль в `.env`. Tabix доступен только через loopback.
+Producers sign in through MetaMask, save products manually or import JSON, and select up to 1000 products under **Publish products** for one wallet transaction and one network fee. Saving a product does not open MetaMask. No service wallet or backend private key is used. Deploy wallet registry v2 and configure its address; the worker under the `blockchain` profile only observes confirmations. See [wallet setup](docs/en/blockchain-config.md).
+
+```sh
+docker compose --profile blockchain up --build -d
+```
+
+See [protocol v1](docs/en/blockchain-protocol.md) and the [blockchain guide](docs/en/blockchain-config.md) for network configuration, deployment and contract checks.
+
+## Current limitations
+
+- Product creation and publication require an authenticated producer; publication is restricted to the product owner. History writes require a merchant.
+- Publication requires wallet registry v2 and a funded producer wallet connected through the MetaMask browser extension. Legacy accounts are removed by the authorized migration 007; products remain.
+- Views may be lost before PostgreSQL outbox persistence; analytics delivery does not block the API response.
+- ClickHouse uses development credentials by default. Configure a password in `.env` before shared or production deployment. Tabix is accessible only through loopback.
+
+
+## React frontend
+
+The English React interface is in [`frontend`](frontend/README.md). Start it with `docker compose up -d --build api frontend` and open http://localhost:5173. Sign in through MetaMask. Set `PUBLIC_BASE_URL=http://localhost:5173` for QR codes to open product passports. See [wallet configuration](docs/en/blockchain-config.md) before publishing products.
+
+Product creation now requires a producer session; history writes require a merchant session. The server derives `producer_id` from the authenticated account. Public reads remain available without a session. Administrator metrics are available only to admins. Blockchain confirmations remain asynchronous and are shown separately from database persistence.

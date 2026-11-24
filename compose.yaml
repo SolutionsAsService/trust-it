@@ -1,10 +1,24 @@
 services:
+  frontend:
+    build: ./frontend
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
   api:
     build: .
     environment:
       HTTP_ADDR: ":8080"
+      AUTHEO_CHAIN_ID: "${AUTHEO_CHAIN_ID:-21270}"
+      AUTHEO_CONTRACT_ADDRESS: "${AUTHEO_CONTRACT_ADDRESS:-}"
+      AUTHEO_RPC_URL: "${AUTHEO_RPC_URL:-https://rpc.testnet.autheo.com}"
       DATABASE_URL: "postgres://trustit:${POSTGRES_PASSWORD:-trustit-dev}@postgres:5432/trustit?sslmode=disable"
-      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://localhost:8080}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://localhost:5173}"
+      FRONTEND_URL: "${FRONTEND_URL:-http://localhost:5173}"
+      ADMIN_WALLETS: "${ADMIN_WALLETS:-}"
       SWAGGER_URL: "${SWAGGER_URL:-http://localhost:8082}"
       DATABASE_MAX_CONNS: "20"
     ports:
@@ -102,6 +116,21 @@ services:
       - ./docker/swagger-ui/default.conf.template:/etc/nginx/templates/default.conf.template:ro
     depends_on:
       - api
+    restart: unless-stopped
+
+  blockchain-worker:
+    profiles: [blockchain]
+    build: ./blockchain-worker
+    environment:
+      DATABASE_URL: "postgres://trustit:${POSTGRES_PASSWORD:-trustit-dev}@postgres:5432/trustit?sslmode=disable"
+      AUTHEO_RPC_URL: "${AUTHEO_RPC_URL:-https://rpc.testnet.autheo.com}"
+      AUTHEO_CHAIN_ID: "${AUTHEO_CHAIN_ID:-21270}"
+      AUTHEO_CONTRACT_ADDRESS: "${AUTHEO_CONTRACT_ADDRESS:-}"
+      AUTHEO_CONFIRMATIONS: "${AUTHEO_CONFIRMATIONS:-2}"
+      BLOCKCHAIN_BATCH_INTERVAL: "${BLOCKCHAIN_BATCH_INTERVAL:-5}"
+    depends_on:
+      api:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:

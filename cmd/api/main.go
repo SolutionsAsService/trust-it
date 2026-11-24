@@ -146,13 +146,24 @@ func main() {
 	service.startViewOutboxWriter(serviceCtx)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", service.root)
+	mux.HandleFunc("POST /api/auth/wallet/challenge", service.walletChallenge)
+	mux.HandleFunc("POST /api/auth/wallet/login", service.walletLogin)
+	mux.HandleFunc("POST /api/v1/publications", service.requireRole("producer", service.prepareBatchPublication))
+	mux.HandleFunc("POST /api/v1/publications/{batchID}/prepare", service.requireRole("producer", service.resumePublication))
+	mux.HandleFunc("POST /api/v1/publications/{batchID}/transaction", service.requireRole("producer", service.recordPublicationTransaction))
+	mux.HandleFunc("POST /api/v1/items/{itemID}/publication", service.requireRole("producer", service.preparePublication))
+	mux.HandleFunc("GET /api/auth/me", service.requireRole("", service.me))
+	mux.HandleFunc("POST /api/auth/logout", service.requireRole("", service.logout))
+	mux.HandleFunc("GET /api/v1/admin/stats", service.requireRole("admin", service.adminStats))
 	mux.HandleFunc("GET /healthz", service.health)
 	mux.HandleFunc("GET /metrics", service.metricsHandler)
-	mux.HandleFunc("POST /api/v1/items", service.createItem)
+	mux.HandleFunc("GET /api/v1/items", service.requireRole("", service.listItems))
+	mux.HandleFunc("POST /api/v1/items", service.requireRole("producer", service.createItem))
 	mux.HandleFunc("GET /api/v1/items/{itemID}", service.getItem)
-	mux.HandleFunc("POST /api/v1/items/{itemID}/history", service.addHistory)
+	mux.HandleFunc("POST /api/v1/items/{itemID}/history", service.requireRole("merchant", service.addHistory))
 	mux.HandleFunc("GET /api/v1/items/{itemID}/qr", service.getItemQR)
-	mux.HandleFunc("GET /i/{itemID}", service.getItem)
+	mux.HandleFunc("GET /i/{itemID}", service.publicItem)
+	mux.HandleFunc("GET /api/v1/items/{itemID}/verification", service.getVerification)
 	server := &http.Server{Addr: cfg.addr, Handler: requestID(cors(service.observeRequests(mux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Printf("Trust-it API listening on %s", cfg.addr)
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -388,6 +399,9 @@ func (a *app) createItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_json", "request body must contain one JSON object")
 		return
 	}
+	if u, ok := r.Context().Value(userContextKey{}).(user); ok {
+		req.ProducerID = u.ID
+	}
 	if err := validateCreateRequest(&req); err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid_item", err.Error())
 		return
@@ -548,9 +562,9 @@ func (a *app) getItem(w http.ResponseWriter, r *http.Request) {
 	}
 	response.PublicURL = a.publicBaseURL + "/i/" + itemID
 	response.Verification = verification{Result: "unconfirmed", Reason: "awaiting_batch"}
-	if status == "confirmed" {
-		response.Verification = verification{Result: "unconfirmed", Reason: "verification_not_implemented"}
-	}
+	_ = status
+	data := a.verificationData(ctx, itemID)
+	response.Verification = verification{Result: data["result"].(string), Reason: data["reason"].(string)}
 	a.recordView(itemID)
 	writeJSONValue(w, http.StatusOK, map[string]any{"item": response, "history": history})
 }
@@ -895,7 +909,11 @@ func requestID(next http.Handler) http.Handler {
 
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Vary", "Origin")
+		if r.Header.Get("Origin") == frontendURL() {
+			w.Header().Set("Access-Control-Allow-Origin", frontendURL())
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key")
 		if r.Method == http.MethodOptions {
