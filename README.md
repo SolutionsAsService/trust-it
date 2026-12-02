@@ -1,5 +1,7 @@
 # Trust-it
 
+[Service overview (PDF)](docs/en/Original%20Goods%20%26%20Information%20Protection%20Service.pdf)
+
 A Go API for public product cards, append-only logistics history and asynchronous view analytics. All development services run through Docker Compose.
 
 See [docs/en](docs/en/README.md) for detailed documentation, including [blockchain deployment and contract checks](docs/en/blockchain-config.md).

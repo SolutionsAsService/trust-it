@@ -10,6 +10,8 @@ backups/
 
 # Go build output
 /bin/
+/dist/
+coverage/
 *.test
 *.out
 
@@ -22,10 +24,21 @@ blockchain-deployer/cache/
 blockchain-deployer/broadcast/
 secrets/
 __pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # React frontend
 frontend/node_modules/
 frontend/dist/
+node_modules/
+*.tsbuildinfo
+*.log
 
 .playwright-cli/
 output/playwright/
