@@ -144,6 +144,21 @@ See [protocol v1](docs/en/blockchain-protocol.md) and the [blockchain guide](doc
 - ClickHouse uses development credentials by default. Configure a password in `.env` before shared or production deployment. Tabix is accessible only through loopback.
 
 
+## Deploying the frontend (Shadw and Vercel)
+
+The repo is deploy-ready as a static site, in the same shape as the other Prometheus sites: a root [`vercel.json`](vercel.json) (`framework: null`, no install or build step, `outputDirectory: "site"`, `cleanUrls`, `fluid`), a second [`site/vercel.json`](site/vercel.json) with `outputDirectory: "."` for a project whose root directory is `site`, a root [`index.html`](index.html) that redirects to `site/`, and a favicon with a dark variant. The built app is committed in [`site/`](site/); the React source stays in [`frontend/`](frontend/). Live address: https://trust-it.shadw.app/.
+
+```sh
+npm ci --prefix frontend
+npm run build:site --prefix frontend   # writes site/ (index.html, 404.html, favicon.svg, vercel.json, assets/)
+```
+
+Rebuild and commit `site/` after any change under `frontend/`. `docker compose` still builds the frontend image from `frontend/` with `npm run build` into `dist/`, unchanged.
+
+- **The API is not part of the static deploy.** The Go API, PostgreSQL, ClickHouse and the workers need a host that runs containers; Shadw serves only static files. On a static host the app opens and says the API is not reachable instead of failing with a parse error. To point a static build at a separate API, build with `VITE_API_BASE=https://api.example.com npm run build:site --prefix frontend`; that API must then allow the site's origin and credentials (CORS and a cross-site session cookie), which this repo does not configure.
+- **Routes inside the app** (`/i/<id>`, `/publications`, `/products`) work on a static host: Vercel rewrites them to `index.html` (see `vercel.json`), and Shadw, which has no rewrites, serves `site/404.html`, a copy of `index.html`, for any unknown path.
+- Assets are referenced relatively, so `site/index.html` also works from a subfolder. For the app's own deep routes, a one-line script in `index.html` resolves assets from the site root.
+
 ## React frontend
 
 The English React interface is in [`frontend`](frontend/README.md). Start it with `docker compose up -d --build api frontend` and open http://localhost:5173. Sign in through MetaMask. Set `PUBLIC_BASE_URL=http://localhost:5173` for QR codes to open product passports. See [wallet configuration](docs/en/blockchain-config.md) before publishing products.

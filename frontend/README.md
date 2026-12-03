@@ -24,5 +24,6 @@ Product creation and history writes retain idempotency keys across uncertain HTT
 ```sh
 npm test --prefix frontend
 npm run build --prefix frontend
+npm run build:site --prefix frontend   # static deploy: writes ../site (see the root README, Deploying the frontend)
 GOCACHE=/tmp/trustit-go-cache go test ./...
 ```
